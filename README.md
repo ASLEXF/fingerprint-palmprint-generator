@@ -11,7 +11,7 @@ The palm generator draws five fingers, the palm, pores, and a 16-bit height map 
 </p>
 
 <p align="center">
-  Right hand. The height map drives a bump of 0.1 mm. Left to right: the whole palm, the palm and finger roots, the fingertips and segments.
+  The height map drives a bump of 0.1 mm. Left to right: the whole palm, the palm and finger roots, the fingertips and segments.
 </p>
 
 ## Quick start
