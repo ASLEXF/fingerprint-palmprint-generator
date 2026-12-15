@@ -40,8 +40,6 @@ The height image is 16-bit grey. 32768 is flat, including everything outside the
 | [`gpu_fingerprint_generator/`](gpu_fingerprint_generator) | SFinGe-style master fingerprint (one distal pad). CPU and CUDA. |
 | [`add_pore_scratch/`](add_pore_scratch) | Adds pores and scratches to fingerprint images that already exist. |
 
-Day-to-day notes — current art values, which seeds are on the hand model, what has not been rebaked — are in [`palmprint_generator/HANDOFF.md`](palmprint_generator/HANDOFF.md).
-
 ## Palm print
 
 One seed is one left hand. `-right` mirrors it. Pattern and size come from a population preset: `han` (default), `european`, `japanese`, or `generic`.
