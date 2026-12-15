@@ -9,3 +9,7 @@ deployment/output/
 
 # Test outputs
 tests/_out/
+
+# Model fitting intermediates (model_fit/blender_dump.py and after)
+model_fit/work/
+model_fit/__pycache__/
