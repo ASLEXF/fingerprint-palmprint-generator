@@ -21,6 +21,41 @@ public:
 
     // Pores are on by default; off leaves the ridges unbroken in both the image and the height map.
     void set_pores(bool on) { with_pores_ = on; }
+    // Creases are on by default; off draws no crease anywhere (image, layers, height map) so the
+    // ridges run on unbroken, for a model that brings its own creases. The strokes are still built
+    // (dump_creases and dump_geometry see them), so the hand and the ridge flow stay the same; the
+    // ridge growth near the creases and the pore positions everywhere differ from the default.
+    void set_creases(bool on) { with_creases_ = on; }
+
+    // Per-finger override to match a 3D model: phalanx proportions (proximal first, summing to
+    // 1; the thumb uses two) and a length multiplier. Applied after the random draws, so the
+    // streams are not shifted. Index 0 thumb .. 4 little. Call before generate().
+    struct FingerFit {
+        double scale = 1;
+        double frac[3] = {0, 0, 0};
+        bool has_frac = false;
+    };
+    void set_finger_fit(int finger, const FingerFit& fit) { finger_fit_[finger] = fit; }
+    // Multiplies the hand-shape breadth and length (x and y of the shape warp, fingers included)
+    // after they are drawn, for a model whose palm skin is unrolled wider than a flat print.
+    void set_palm_fit(double width, double length) { palm_fit_width_ = width; palm_fit_length_ = length; }
+
+    // Lines the ridges should follow where they already run nearly along them (within 45
+    // degrees): a model's flexion creases, mapped into this hand's image. Ridges that meet a
+    // line at a steeper angle keep crossing it. Points are px of an image of this seed and fit
+    // made at px_per_cm with canvas width `width`, mirrored like that image (`right`); the dpi
+    // of that image need not be this one's. Call before generate().
+    struct Guide {
+        std::vector<cv::Point2d> pts;
+        double reach_cm = 0.2;   // the pull is down to 1/e this far from the line
+        double strength = 1;     // 0..1
+    };
+    void set_guides(std::vector<Guide> guides, double px_per_cm, int width, bool right) {
+        guides_ = std::move(guides);
+        guide_px_per_cm_ = px_per_cm;
+        guide_width_ = width;
+        guide_right_ = right;
+    }
 
     void generate();
     bool save(const std::string& path) const;
@@ -31,6 +66,9 @@ public:
     bool save_height(const std::string& path, double relief_mm) const;
     // Crease centre lines and radii (px) plus the hand outline, as JSON for the depth-profile editor.
     bool dump_creases(const std::string& path) const;
+    // Finger axes, joint boundaries, tips and widths plus the full outline, in image px of the
+    // final (mirrored for -right) image, as JSON: landmarks for warping the print onto a model.
+    bool dump_geometry(const std::string& path) const;
 
     const cv::Mat& image() const { return image_; }
 
@@ -87,6 +125,9 @@ private:
         double twist = 0;
         cv::Point3d waves[3];
         double wave_phase[3] = {};
+        // Slow bends of the ridge flow on the middle and proximal phalanges.
+        cv::Point3d bends[2];
+        double bend_phase[2] = {};
     };
 
     static int pack(int region, int finger) { return region * 8 + finger; }
@@ -110,6 +151,7 @@ private:
     void soften_outline();
     cv::Point2d thumb_web() const;
     void build_orientation();
+    void relax_orientation();
     void build_period();
     void render_ridges();
     void composite();
@@ -166,6 +208,15 @@ private:
     double ridge_user_scale_ = 0.8;
     double crease_user_scale_ = 0.5;
     bool with_pores_ = true;
+    bool with_creases_ = true;
+    FingerFit finger_fit_[5];
+    double palm_fit_width_ = 1;
+    double palm_fit_length_ = 1;
+    std::vector<Guide> guides_;
+    double guide_px_per_cm_ = 1;
+    int guide_width_ = 0;
+    bool guide_right_ = false;
+    std::string guide_summary_;
     double base_period_ = 5;
     double period_min_ = 4;
     double period_max_ = 7;
@@ -177,6 +228,7 @@ private:
     cv::Mat labels_;
     cv::Mat creases_;
     cv::Mat orientation_;
+    cv::Mat flow_agree_;  // CV_8U, only between build_orientation() and its relaxation
     cv::Mat period_;
     cv::Mat ridges_;
     cv::Mat pores_;   // CV_8U, 255 where a pore was drawn (flipped with the hand)

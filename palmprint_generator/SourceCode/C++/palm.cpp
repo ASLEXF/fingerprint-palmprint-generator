@@ -18,10 +18,49 @@ namespace {
 constexpr int kFingers = 5;
 constexpr int kPalm = 7;
 constexpr int kAngles = 32;
-constexpr int kPeriods = 8;
+// Period bins over period_min_..period_max_ (0.85-2.8x the base): 0.075x the base each, as fine
+// as the 8 bins over 0.85-1.5x were before the finger segments went to 2.5x.
+constexpr int kPeriods = 26;
 constexpr int kIterations = 10;
 constexpr double kRidgePeriodCm = 0.048;
 constexpr double kMinPeriodPx = 5.0;
+// Ridge growth: every pass rescales the filtered field to this RMS before the tanh. With the
+// kernels normalised to a unit answer on their own ridge spacing the whole hand settles at one
+// level, about 0.78 RMS: rounded ridges of even thickness on pads, phalanges and palm alike.
+constexpr double kRidgeDrive = 1.4;
+
+// Slow variation of the palm's relief in 0.5 cm cells (height map only): the ridge amplitude
+// by +-kPalmSwell of itself, the ground level by +-kPalmLift relief units. These were 0.3 and
+// 0.12, half a ridge's own height, and rendered as camouflage blotches across the palm.
+constexpr double kPalmSwell = 0.08;
+constexpr double kPalmLift = 0.015;
+
+// The ridge period eases from one region's value to the next over this Gaussian sigma (cm), so
+// the 2.5x phalanges meet the fingertips and the palm in a gradient, not a step.
+constexpr double kPeriodBlend = 0.12;
+// Extra period variation on the middle and proximal phalanges, in cells of this size (cm):
+// parallel ridges have to split and end where their spacing changes.
+constexpr double kSegmentPeriodCell = 0.7;
+constexpr double kSegmentPeriodNoise = 0.08;
+
+// Ridge flow relaxation (relax_orientation). The designed flow is put together from separate
+// fields: one per phalanx, five blended ones on the palm. Where two of them meet at a steep
+// angle the ridges of one used to stop dead against the other's along a line. On a coarse grid
+// the flow is smoothed in doubled-angle space, pass after pass, while being pulled back to the
+// design wherever the design agrees with itself; along such a line it does not, so there the
+// flow is free to turn from one side's direction to the other's.
+constexpr double kRelaxCell = 0.04;      // cm per cell of the working grid
+constexpr double kRelaxStep = 0.08;      // Gaussian sigma of one smoothing pass, cm
+constexpr int kRelaxPasses = 40;
+constexpr double kRelaxLength = 0.10;    // cm over which the kept design may still be smoothed
+constexpr double kRelaxBorder = 0.30;    // cm either side of a line where two fields meet
+constexpr double kRelaxWindow = 0.12;    // cm: window in which the design's coherence is measured there
+constexpr double kRelaxFree = 0.75;      // coherence at and below which the design is let go
+constexpr double kRelaxHeld = 0.95;      // coherence from which it is kept in full
+constexpr double kBlendFree = 0.40;      // the same for the palm's blend: |weighted mean of the
+constexpr double kBlendHeld = 0.75;      // fields' doubled-angle vectors| (two at 60 deg: 0.5)
+constexpr double kGuidePull = 1.0;       // pull of a full-strength guide line, per pass
+constexpr double kGuideAgree = 0.6;      // cos(2 x angle to the line) from which the pull is full
 // Palm landmarks are written in a design frame and pass through anat() into the model
 // frame. anat() widens the hand 1.15x and lengthens the palm below the knuckles 1.31x, so
 // the standard hand is about 18 cm long with an 11 cm palm and an 8 cm breadth (ANSUR II
@@ -52,6 +91,11 @@ constexpr double kWebClose = 0.30;       // gaps narrower than twice this are fi
 constexpr double kThumbWebClose = 0.55;  // rounding of the thumb-index web
 constexpr double kThumbBaseClose = 0.70; // rounding where the thumb's outer edge meets the thenar
 constexpr double kEdgeSmooth = 0.10;     // Gaussian sigma for the final corner rounding
+
+// The thenar's arcs are circles around a point this far up the thumb's axis from its base (cm).
+// At 1.1 cm (the first version) the arcs beside the thumb base ran along the thumb, up to 80
+// degrees off the thumb's own cross ridges; from here they meet them within about 30.
+constexpr double kThenarArcCentre = 2.8;
 
 // Interdigital loop core and its triradius, cm below the gap between two finger bases.
 constexpr double kLoopCoreDepth = 0.8;
@@ -356,6 +400,8 @@ void PalmPrint::build_geometry() {
     shape_ax_ = breadth_ratio * shape.uniform(0.95, 1.05);
     shape_ay_ = shape.uniform(0.96, 1.04);
     shape_taper_ = shape.uniform(-0.025, 0.025);
+    shape_ax_ *= palm_fit_width_;
+    shape_ay_ *= palm_fit_length_;
     length_scale_ = shape_scale_ * std::sqrt(shape_ax_ * shape_ay_);
     const double spread = shape.uniform(0.75, 1.3);
     // Mostly abduction: turning the thumb towards the palm lays its edge over the life line.
@@ -366,7 +412,7 @@ void PalmPrint::build_geometry() {
     // Ridge period and pore spacing follow sex (women have finer ridges and denser pores).
     base_period_ = std::max(kMinPeriodPx, px(kRidgePeriodCm * pop_->ridge_scale[sex_] * ridge_user_scale_));
     period_min_ = base_period_ * 0.85;
-    period_max_ = base_period_ * 1.5;
+    period_max_ = base_period_ * 2.8;   // bin range kept from the 2.5x phalanges; the used periods top out near 1.3x
     pore_spacing_cm_ = pop_->pore_cell[sex_];
     {
         char buf[160];
@@ -394,6 +440,10 @@ void PalmPrint::build_geometry() {
             f.frac[1] = 0.32;
             f.frac[2] = 0.26;
         }
+        const FingerFit& fit = finger_fit_[i];
+        f.length *= fit.scale;
+        if (fit.has_frac)
+            for (int s = 0; s < 3; ++s) f.frac[s] = s < f.segments ? fit.frac[s] : 0.0;
         f.slope = rng_.uniform(-0.3, 0.3);
         f.prox_bow = rng_.uniform(0.2, 0.5) * (rng_.uniform(0, 2) ? 1.0 : -1.0);
         f.pip_lines = 1 + rng_.uniform(0, 3);
@@ -463,6 +513,19 @@ void PalmPrint::build_geometry() {
             f.waves[k] = {std::cos(dir) * 2 * CV_PI / wavelength, std::sin(dir) * 2 * CV_PI / wavelength,
                 tips.uniform(0.02, 0.035)};
             f.wave_phase[k] = tips.uniform(0.0, 2 * CV_PI);
+        }
+    }
+    // Slow bends for the middle and proximal phalanges (wavelength 1.4-2.6 cm, up to about
+    // 8 degrees each): at 2.5x the fingertip spacing a phalanx holds only some twenty ridges,
+    // and straight parallel ones read as ruled lines. Own stream, so nothing else shifts.
+    cv::RNG bends(stream_seed(6));
+    for (auto& f : fingers_) {
+        for (int k = 0; k < 2; ++k) {
+            const double wavelength = bends.uniform(1.4, 2.6);
+            const double dir = bends.uniform(0.0, CV_PI);
+            f.bends[k] = {std::cos(dir) * 2 * CV_PI / wavelength, std::sin(dir) * 2 * CV_PI / wavelength,
+                bends.uniform(0.07, 0.14)};
+            f.bend_phase[k] = bends.uniform(0.0, 2 * CV_PI);
         }
     }
 
@@ -978,9 +1041,10 @@ void PalmPrint::rasterize() {
         add_curve({anat(a), anat(b), anat(c)}, 0.02, 0.04, 0.02, lines);
     }
 
-    for (const auto& stroke : strokes_)
-        for (size_t i = 0; i < stroke.pts.size(); ++i)
-            cv::circle(creases_, stroke.pts[i], stroke.radii[i], cv::Scalar(255), cv::FILLED, cv::LINE_8);
+    if (with_creases_)
+        for (const auto& stroke : strokes_)
+            for (size_t i = 0; i < stroke.pts.size(); ++i)
+                cv::circle(creases_, stroke.pts[i], stroke.radii[i], cv::Scalar(255), cv::FILLED, cv::LINE_8);
     creases_.setTo(0, labels_ == 0);
 }
 
@@ -992,6 +1056,11 @@ double PalmPrint::finger_field(const Finger& f, int region, const cv::Point2d& p
     // Fine waves (wavelength 0.6-1.2 cm, under 0.1 rad) so pads and phalanges are not textbook-clean.
     for (int k = 0; k < 3; ++k)
         across += f.waves[k].z * std::sin(f.waves[k].x * p.x + f.waves[k].y * p.y + f.wave_phase[k]);
+    if (region != DISTAL)
+        for (int k = 0; k < 2; ++k)
+            across += f.bends[k].z * std::sin(f.bends[k].x * p.x + f.bends[k].y * p.y + f.bend_phase[k]);
+    // Middle and proximal phalanges are parallel ridges across the finger, not a fingerprint
+    // flow. The crossing horizontal and vertical lines are drawn separately on the height map.
     if (region == MIDDLE) return across + f.slope + 0.18 * u;
     if (region == PROXIMAL) return across + 0.5 * f.slope + f.prox_bow * u;
 
@@ -1039,7 +1108,7 @@ double PalmPrint::palm_field(int region, const cv::Point2d& p) const {
     }
     case THENAR: {
         if (!thenar_whorl_) {
-            cv::Point2d c = fingers_[0].base + cv::Point2d(-0.6, -0.9);
+            cv::Point2d c = fingers_[0].base + fingers_[0].axis_dir * kThenarArcCentre;
             return std::atan2(p.y - c.y, p.x - c.x) + CV_PI / 2.0;
         }
         const double tilt = 1.05;
@@ -1063,6 +1132,9 @@ double PalmPrint::palm_field(int region, const cv::Point2d& p) const {
 
 void PalmPrint::build_orientation() {
     orientation_ = cv::Mat::zeros(labels_.size(), CV_32F);
+    // How far the palm's blended fields agree (255 = fully, also on the fingers, whose fields
+    // are not blended); relax_orientation() lets the flow go where they cancel.
+    flow_agree_ = cv::Mat::zeros(labels_.size(), CV_8U);
     cv::Mat warp(7, 5, CV_32F);
     rng_.fill(warp, cv::RNG::UNIFORM, -0.14, 0.14);
     cv::resize(warp, warp, labels_.size(), 0, 0, cv::INTER_CUBIC);
@@ -1088,29 +1160,264 @@ void PalmPrint::build_orientation() {
             const uint8_t* lab = labels_.ptr<uint8_t>(y);
             const float* wp = warp.ptr<float>(y);
             float* ang = orientation_.ptr<float>(y);
+            uint8_t* agree = flow_agree_.ptr<uint8_t>(y);
             for (int x = 0; x < labels_.cols; ++x) {
                 if (!lab[x]) continue;
                 const int region = region_of(lab[x]);
                 const int finger = finger_of(lab[x]);
                 const cv::Point2d p = to_cm(x, y);
                 double theta;
+                agree[x] = 255;
                 if (region <= PROXIMAL && finger < kFingers) {
                     theta = finger_field(fingers_[finger], region, p);
                 } else {
-                    double c2 = 0, s2 = 0;
+                    double c2 = 0, s2 = 0, total = 0;
                     for (int k = 0; k < kPalmRegions; ++k) {
                         double w = weights[k].at<float>(y, x);
                         if (w < 0.002) continue;
                         double t = palm_field(palm_regions[k], p);
                         c2 += w * std::cos(2 * t);
                         s2 += w * std::sin(2 * t);
+                        total += w;
                     }
                     theta = 0.5 * std::atan2(s2, c2);
+                    if (total > 0) agree[x] = static_cast<uint8_t>(std::min(255.0, 255.0 * std::hypot(c2, s2) / total));
                 }
                 ang[x] = static_cast<float>(warp_angle(p, theta) + wp[x]);
             }
         }
     });
+    warp.release();
+    for (auto& w : weights) w.release();
+    relax_orientation();
+    flow_agree_.release();
+}
+
+// Takes the seams out of the ridge flow (see kRelaxCell and after) and bends it onto the guide
+// lines. The distal pads keep their designed patterns exactly and act as fixed boundary values.
+void PalmPrint::relax_orientation() {
+    const int rows = labels_.rows, cols = labels_.cols;
+    const int step = std::max(1, cvRound(px(kRelaxCell)));
+    const int ch = (rows + step - 1) / step, cw = (cols + step - 1) / step;
+    const double cell_cm = step / scale_;
+
+    // Designed flow per cell: mean doubled-angle vector, share of the cell on the hand, whether
+    // the cell is (mostly) distal pad, how far the palm's blended fields agree there, and which
+    // separately built field it belongs to (each phalanx its own, the palm one).
+    cv::Mat c0(ch, cw, CV_32F, cv::Scalar(0)), s0(ch, cw, CV_32F, cv::Scalar(0));
+    cv::Mat cover(ch, cw, CV_32F, cv::Scalar(0)), pad(ch, cw, CV_32F, cv::Scalar(0)), agree(ch, cw, CV_32F, cv::Scalar(0));
+    cv::Mat field_lo(ch, cw, CV_8U, cv::Scalar(255)), field_hi(ch, cw, CV_8U, cv::Scalar(0));
+    cv::parallel_for_(cv::Range(0, ch), [&](const cv::Range& range) {
+        for (int cy = range.start; cy < range.end; ++cy) {
+            float* c = c0.ptr<float>(cy);
+            float* s = s0.ptr<float>(cy);
+            float* m = cover.ptr<float>(cy);
+            float* d = pad.ptr<float>(cy);
+            float* ag = agree.ptr<float>(cy);
+            uint8_t* lo = field_lo.ptr<uint8_t>(cy);
+            uint8_t* hi = field_hi.ptr<uint8_t>(cy);
+            for (int y = cy * step; y < std::min(rows, (cy + 1) * step); ++y) {
+                const uint8_t* lab = labels_.ptr<uint8_t>(y);
+                const float* ang = orientation_.ptr<float>(y);
+                const uint8_t* fa = flow_agree_.ptr<uint8_t>(y);
+                for (int x = 0; x < cols; ++x) {
+                    if (!lab[x]) continue;
+                    const int cx = x / step;
+                    c[cx] += std::cos(2.f * ang[x]);
+                    s[cx] += std::sin(2.f * ang[x]);
+                    m[cx] += 1.f;
+                    ag[cx] += fa[x] / 255.f;
+                    if (region_of(lab[x]) == DISTAL) d[cx] += 1.f;
+                    const uint8_t field = region_of(lab[x]) <= PROXIMAL && finger_of(lab[x]) < kFingers ? lab[x] : 200;
+                    lo[cx] = std::min(lo[cx], field);
+                    hi[cx] = std::max(hi[cx], field);
+                }
+            }
+        }
+    });
+
+    // Cells within kRelaxBorder of a line where two separately built fields meet.
+    cv::Mat border(ch, cw, CV_8U, cv::Scalar(0));
+    for (int y = 0; y < ch; ++y)
+        for (int x = 0; x < cw; ++x) {
+            const uint8_t hi = field_hi.at<uint8_t>(y, x);
+            if (!hi) continue;
+            bool edge = field_lo.at<uint8_t>(y, x) != hi;
+            if (x + 1 < cw && field_hi.at<uint8_t>(y, x + 1) && field_hi.at<uint8_t>(y, x + 1) != hi) edge = true;
+            if (y + 1 < ch && field_hi.at<uint8_t>(y + 1, x) && field_hi.at<uint8_t>(y + 1, x) != hi) edge = true;
+            if (edge) border.at<uint8_t>(y, x) = 255;
+        }
+    {
+        const int r = std::max(1, cvRound(kRelaxBorder / cell_cm));
+        cv::dilate(border, border, cv::getStructuringElement(cv::MORPH_ELLIPSE, cv::Size(2 * r + 1, 2 * r + 1)));
+    }
+
+    // Near such a line the design is kept only as far as it agrees with itself around the cell:
+    // |mean doubled-angle vector| over kRelaxWindow, 1 in a smooth flow, towards 0 across a
+    // seam. On the palm it is kept as far as the blended fields agree. The singular points of
+    // one field (triradii, loop cores) lie inside it and stay as designed.
+    const double window = std::max(0.8, kRelaxWindow / cell_cm);
+    cv::Mat bc, bs, bm;
+    cv::GaussianBlur(c0, bc, cv::Size(0, 0), window);
+    cv::GaussianBlur(s0, bs, cv::Size(0, 0), window);
+    cv::GaussianBlur(cover, bm, cv::Size(0, 0), window);
+    const double sigma = std::max(0.8, kRelaxStep / cell_cm);
+    const double hold_full = std::pow(sigma * cell_cm / kRelaxLength, 2);
+    const double free_at = kRelaxFree, held_at = kRelaxHeld;
+    const double blend_free = kBlendFree, blend_held = kBlendHeld;
+    cv::Mat hold(ch, cw, CV_32F, cv::Scalar(0)), pinned(ch, cw, CV_8U, cv::Scalar(0));
+    long long cells = 0, freed = 0;
+    for (int y = 0; y < ch; ++y) {
+        float* c = c0.ptr<float>(y);
+        float* s = s0.ptr<float>(y);
+        float* m = cover.ptr<float>(y);
+        const float* d = pad.ptr<float>(y);
+        float* h = hold.ptr<float>(y);
+        uint8_t* pin = pinned.ptr<uint8_t>(y);
+        for (int x = 0; x < cw; ++x) {
+            if (m[x] <= 0) continue;
+            double keep = smoothstep((agree.at<float>(y, x) / m[x] - blend_free) / (blend_held - blend_free));
+            if (border.at<uint8_t>(y, x)) {
+                const double coherence = std::hypot(bc.at<float>(y, x), bs.at<float>(y, x)) / std::max(1e-6f, bm.at<float>(y, x));
+                keep = std::min(keep, smoothstep((coherence - free_at) / (held_at - free_at)));
+            }
+            h[x] = static_cast<float>(hold_full * keep);
+            pin[x] = d[x] > 0.5f * m[x];
+            ++cells;
+            if (!pin[x] && keep < 0.5) ++freed;
+            const double n = std::hypot(c[x], s[x]);
+            if (n > 1e-6) {
+                c[x] = static_cast<float>(c[x] / n);
+                s[x] = static_cast<float>(s[x] / n);
+            } else {
+                c[x] = 1.f;
+                s[x] = 0.f;
+            }
+            m[x] /= static_cast<float>(step * step);
+        }
+    }
+
+    // Guide lines: per cell the nearest line's direction, weighted by distance and by how
+    // closely the designed flow already follows it. Guides come in px of a reference image.
+    cv::Mat gc(ch, cw, CV_32F, cv::Scalar(0)), gs(ch, cw, CV_32F, cv::Scalar(0));
+    long long guided = 0;
+    if (!guides_.empty() && guide_px_per_cm_ > 0) {
+        cv::Mat gw(ch, cw, CV_32F, cv::Scalar(0));
+        const double ref_margin = std::max(8.0, std::round(0.45 * guide_px_per_cm_));   // margin_ of that image
+        auto to_cell = [&](const cv::Point2d& q) {
+            const double xl = guide_right_ ? guide_width_ - 1 - q.x : q.x;
+            const double X = (xl - ref_margin) / guide_px_per_cm_ * scale_ + margin_;
+            const double Y = (q.y - ref_margin) / guide_px_per_cm_ * scale_ + margin_;
+            return cv::Point2d((X + 0.5) / step - 0.5, (Y + 0.5) / step - 0.5);
+        };
+        for (const Guide& g : guides_) {
+            const double reach = std::max(0.5, g.reach_cm / cell_cm);
+            const int box = cvCeil(2.5 * reach);
+            for (size_t i = 0; i + 1 < g.pts.size(); ++i) {
+                const cv::Point2d a = to_cell(g.pts[i]), b = to_cell(g.pts[i + 1]);
+                const double vx = b.x - a.x, vy = b.y - a.y, vv = vx * vx + vy * vy;
+                if (vv < 1e-12) continue;
+                const double doubled = 2.0 * std::atan2(vy, vx);
+                const float tc = static_cast<float>(std::cos(doubled)), ts = static_cast<float>(std::sin(doubled));
+                const int xa = std::max(0, cvFloor(std::min(a.x, b.x)) - box), xb = std::min(cw - 1, cvCeil(std::max(a.x, b.x)) + box);
+                const int ya = std::max(0, cvFloor(std::min(a.y, b.y)) - box), yb = std::min(ch - 1, cvCeil(std::max(a.y, b.y)) + box);
+                for (int y = ya; y <= yb; ++y)
+                    for (int x = xa; x <= xb; ++x) {
+                        const double t = std::clamp(((x - a.x) * vx + (y - a.y) * vy) / vv, 0.0, 1.0);
+                        const double d = std::hypot(x - (a.x + vx * t), y - (a.y + vy * t)) / reach;
+                        const float w = static_cast<float>(std::clamp(g.strength, 0.0, 1.0) * std::exp(-d * d));
+                        if (w > gw.at<float>(y, x)) {
+                            gw.at<float>(y, x) = w;
+                            gc.at<float>(y, x) = tc;
+                            gs.at<float>(y, x) = ts;
+                        }
+                    }
+            }
+        }
+        const double pull = kGuidePull, agree_full = kGuideAgree;
+        for (int y = 0; y < ch; ++y)
+            for (int x = 0; x < cw; ++x) {
+                float& w = gw.at<float>(y, x);
+                if (w <= 0 || cover.at<float>(y, x) <= 0 || pinned.at<uint8_t>(y, x)) {
+                    gc.at<float>(y, x) = gs.at<float>(y, x) = 0.f;
+                    continue;
+                }
+                const double agree = c0.at<float>(y, x) * gc.at<float>(y, x) + s0.at<float>(y, x) * gs.at<float>(y, x);
+                w *= static_cast<float>(pull * smoothstep(agree / agree_full));
+                if (w > 0.25f * pull) ++guided;
+                gc.at<float>(y, x) *= w;
+                gs.at<float>(y, x) *= w;
+            }
+    }
+
+    cv::Mat vc = c0.clone(), vs = s0.clone(), wc, ws;
+    vc.setTo(0, cover <= 0);
+    vs.setTo(0, cover <= 0);
+    const int passes = kRelaxPasses;
+    for (int pass = 0; pass < passes; ++pass) {
+        cv::multiply(vc, cover, wc);
+        cv::multiply(vs, cover, ws);
+        cv::GaussianBlur(wc, wc, cv::Size(0, 0), sigma);
+        cv::GaussianBlur(ws, ws, cv::Size(0, 0), sigma);
+        for (int y = 0; y < ch; ++y) {
+            const float* m = cover.ptr<float>(y);
+            const uint8_t* pin = pinned.ptr<uint8_t>(y);
+            const float* c = c0.ptr<float>(y);
+            const float* s = s0.ptr<float>(y);
+            const float* h = hold.ptr<float>(y);
+            const float* gx = gc.ptr<float>(y);
+            const float* gy = gs.ptr<float>(y);
+            const float* sc = wc.ptr<float>(y);
+            const float* ss = ws.ptr<float>(y);
+            float* oc = vc.ptr<float>(y);
+            float* os = vs.ptr<float>(y);
+            for (int x = 0; x < cw; ++x) {
+                if (m[x] <= 0) continue;
+                if (pin[x]) {
+                    oc[x] = c[x];
+                    os[x] = s[x];
+                    continue;
+                }
+                double n = std::hypot(sc[x], ss[x]);
+                double a = n > 1e-9 ? sc[x] / n : c[x], b = n > 1e-9 ? ss[x] / n : s[x];
+                a += h[x] * c[x] + gx[x];
+                b += h[x] * s[x] + gy[x];
+                n = std::hypot(a, b);
+                oc[x] = n > 1e-9 ? static_cast<float>(a / n) : c[x];
+                os[x] = n > 1e-9 ? static_cast<float>(b / n) : s[x];
+            }
+        }
+    }
+
+    // Back to full size: bilinear in the doubled-angle vectors (cells off the hand are zero and
+    // only shorten the sum). Distal pads keep the designed angle.
+    cv::parallel_for_(cv::Range(0, rows), [&](const cv::Range& range) {
+        for (int y = range.start; y < range.end; ++y) {
+            const uint8_t* lab = labels_.ptr<uint8_t>(y);
+            float* ang = orientation_.ptr<float>(y);
+            const double fy = std::clamp((y + 0.5) / step - 0.5, 0.0, ch - 1.0);
+            const int y0 = std::min(ch - 1, static_cast<int>(fy)), y1 = std::min(ch - 1, y0 + 1);
+            const float ty = static_cast<float>(fy - y0);
+            const float* c_a = vc.ptr<float>(y0);
+            const float* c_b = vc.ptr<float>(y1);
+            const float* s_a = vs.ptr<float>(y0);
+            const float* s_b = vs.ptr<float>(y1);
+            for (int x = 0; x < cols; ++x) {
+                if (!lab[x] || region_of(lab[x]) == DISTAL) continue;
+                const double fx = std::clamp((x + 0.5) / step - 0.5, 0.0, cw - 1.0);
+                const int x0 = std::min(cw - 1, static_cast<int>(fx)), x1 = std::min(cw - 1, x0 + 1);
+                const float tx = static_cast<float>(fx - x0);
+                const float c = (c_a[x0] * (1 - tx) + c_a[x1] * tx) * (1 - ty) + (c_b[x0] * (1 - tx) + c_b[x1] * tx) * ty;
+                const float s = (s_a[x0] * (1 - tx) + s_a[x1] * tx) * (1 - ty) + (s_b[x0] * (1 - tx) + s_b[x1] * tx) * ty;
+                if (c * c + s * s > 1e-8f) ang[x] = 0.5f * std::atan2(s, c);
+            }
+        }
+    });
+
+    char buf[160];
+    std::snprintf(buf, sizeof(buf), " grid=%dx%d cell=%.3fcm freed=%.1f%% guides=%d guided=%.2fcm2",
+        cw, ch, cell_cm, cells ? 100.0 * freed / cells : 0.0, static_cast<int>(guides_.size()), guided * cell_cm * cell_cm);
+    guide_summary_ = buf;
 }
 
 void PalmPrint::build_period() {
@@ -1119,16 +1426,63 @@ void PalmPrint::build_period() {
     rng_.fill(low, cv::RNG::UNIFORM, -1.0, 1.0);
     cv::resize(low, low, labels_.size(), 0, 0, cv::INTER_CUBIC);
     // Relative to the fingertip-scale base period. Palm ridges are about 20-30% coarser than
-    // fingertip ridges (ridge density about 10-12 vs 13-16 per 5 mm diagonal).
-    const double factor[] = {1.0, 0.95, 1.0, 1.05, 1.2, 1.25, 1.25, 1.27, 1.2};
+    // fingertip ridges. Only the distal pads are fine. The middle and proximal phalanges use the
+    // palm's 1.25 (2026-12-14: the same ridge width as the palm; the earlier 2.5 was wider).
+    const double factor[] = {1.0, 0.95, 1.25, 1.25, 1.2, 1.25, 1.25, 1.27, 1.2};
 
+    // Finer variation on the middle and proximal phalanges, from its own stream.
+    cv::RNG segment_rng(stream_seed(7));
+    const int cell = std::max(4, cvRound(px(kSegmentPeriodCell)));
+    cv::Mat fine(labels_.rows / cell + 3, labels_.cols / cell + 3, CV_32F);
+    segment_rng.fill(fine, cv::RNG::UNIFORM, -1.0, 1.0);
+    cv::resize(fine, fine, labels_.size(), 0, 0, cv::INTER_CUBIC);
+    const double segment_noise = kSegmentPeriodNoise;
+
+    // log(period) and the hand mask, blurred together, give each pixel the geometric mean of
+    // the periods around it on the hand.
+    cv::Mat covered(labels_.size(), CV_32F, cv::Scalar(0));
     for (int y = 0; y < labels_.rows; ++y) {
         const uint8_t* lab = labels_.ptr<uint8_t>(y);
         const float* noise = low.ptr<float>(y);
+        const float* fn = fine.ptr<float>(y);
         float* per = period_.ptr<float>(y);
+        float* cov = covered.ptr<float>(y);
         for (int x = 0; x < labels_.cols; ++x) {
             if (!lab[x]) continue;
-            double p = base_period_ * factor[std::clamp(region_of(lab[x]), 0, 8)] * (1.0 + 0.07 * noise[x]);
+            const int region = std::clamp(region_of(lab[x]), 0, 8);
+            double vary = 0.07 * noise[x];
+            if (region == MIDDLE || region == PROXIMAL) vary += segment_noise * fn[x];
+            per[x] = static_cast<float>(std::log(base_period_ * factor[region] * (1.0 + vary)));
+            cov[x] = 1.f;
+        }
+    }
+    low.release();
+    fine.release();
+    const double blend = std::max(0.5, px(kPeriodBlend));
+    cv::GaussianBlur(period_, period_, cv::Size(0, 0), blend);
+    cv::GaussianBlur(covered, covered, cv::Size(0, 0), blend);
+    for (int y = 0; y < labels_.rows; ++y) {
+        const uint8_t* lab = labels_.ptr<uint8_t>(y);
+        const float* cov = covered.ptr<float>(y);
+        float* per = period_.ptr<float>(y);
+        for (int x = 0; x < labels_.cols; ++x) {
+            if (!lab[x]) {
+                per[x] = 0.f;
+                continue;
+            }
+            double p = std::exp(per[x] / std::max(cov[x], 1e-4f));
+            const int region = region_of(lab[x]);
+            const int finger = finger_of(lab[x]);
+            // Coarser ridges only in a band on the flexion crease. The rest of the phalanx
+            // stays at the palm width. The fingertip is not a fold, so it is left out.
+            if ((region == MIDDLE || region == PROXIMAL) && finger < kFingers) {
+                const Finger& f = fingers_[finger];
+                const double along = (to_cm(x, y) - f.base).dot(f.axis_dir);
+                const int s0 = region == MIDDLE ? 1 : 0;
+                const double d = std::min(std::abs(along - f.seg_at[s0]), std::abs(along - f.seg_at[s0 + 1]));
+                const double band = 1.0 - smoothstep(d / 0.32);
+                p *= 1.0 + band * (2.4 / 1.25 - 1.0);
+            }
             per[x] = static_cast<float>(std::clamp(p, period_min_, period_max_));
         }
     }
@@ -1158,6 +1512,23 @@ void PalmPrint::render_ridges() {
             cv::Mat k = cv::getGaborKernel(cv::Size(2 * half + 1, 2 * half + 1), sigma,
                 ridge + CV_PI / 2.0, period, gamma, 0, CV_32F);
             k -= cv::mean(k)[0];
+            // Unit answer to a ridge pattern of the kernel's own direction and period. The one gain
+            // per pass below then drives every region alike. Unit energy (the 2026-10-26 version)
+            // still left the answer growing with the period: the 2.5x phalanges came out saturated
+            // (RMS 0.92, flat-topped) and the fingertip pads under-driven (0.64: thin ridges, pores
+            // missing in patches).
+            {
+                // getGaborKernel: carrier cos(2 pi xr / period), xr = x cos(theta) + y sin(theta),
+                // stored point-mirrored (the kernel is even, so that does not matter).
+                const double ct = std::cos(ridge + CV_PI / 2.0), st = std::sin(ridge + CV_PI / 2.0);
+                double answer = 0;
+                for (int y = -half; y <= half; ++y) {
+                    const float* row = k.ptr<float>(half - y);
+                    for (int x = -half; x <= half; ++x)
+                        answer += row[half - x] * std::cos(2 * CV_PI * (x * ct + y * st) / period);
+                }
+                k /= std::max(1e-12, answer);
+            }
             kernels[a * kPeriods + b] = k;
             halves[a * kPeriods + b] = half;
         }
@@ -1221,7 +1592,7 @@ void PalmPrint::render_ridges() {
                     ++count;
                 }
         }
-        const double gain = 1.8 / std::sqrt(std::max(1e-12, sq / std::max(1LL, count)));
+        const double gain = kRidgeDrive / std::sqrt(std::max(1e-12, sq / std::max(1LL, count)));
         for (int y = 0; y < rows; ++y) {
             const float* v = next.ptr<float>(y);
             float* c = cur.ptr<float>(y);
@@ -1281,7 +1652,9 @@ void PalmPrint::composite() {
     cv::Scalar broken_mean = cv::mean(broken);
     cv::Mat ragged = (broken > broken_mean[0]) & band;
     ink.setTo(0, creases_);
-    ink.setTo(0, ragged);
+    // The band still draws from rng_ without creases, keeping the draw count up to here; the pore
+    // loop below depends on the crease mask, so its draws (and the pores) differ anyway.
+    if (with_creases_) ink.setTo(0, ragged);
 
     cv::Mat ridge_bin = (ridges_ > 0.3f) & hand;
     ridge_bin.setTo(0, creases_);
@@ -1293,9 +1666,10 @@ void PalmPrint::composite() {
     // 0.028-0.031 cm all round to 6 px), so cell edges are floor(i * cell).
     const double cell = std::max(2.0, px(pore_spacing_cm_));
     auto edge = [&](int i) { return static_cast<int>(std::floor(i * cell)); };
-    // Pore radius is 1 px (sometimes 2) at 500 dpi, about 0.05-0.1 mm; scale it above that so
-    // pores keep their real size at 1000 dpi and beyond.
-    const int grow = std::max(1, cvRound(dpi_ / 500.0));
+    // Pore radius is 1 px (sometimes 2). It used to grow with dpi/500 so a 1000 dpi pore kept
+    // the 500 dpi physical size, and on the bump that read as too big. dpi/1000 leaves 500 and
+    // 600 dpi unchanged and halves the 1000 dpi radius.
+    const int grow = std::max(1, cvRound(dpi_ / 1000.0));
     const int radius = base_period_ >= 8 ? grow : 0;
     const float center = static_cast<float>(std::max(1.0, base_period_ * 0.2));
     const int gx = cvCeil(ink.cols / cell), gy = cvCeil(ink.rows / cell);
@@ -1312,7 +1686,8 @@ void PalmPrint::composite() {
                 const float* d = dist.ptr<float>(y);
                 for (int x = edge(cx); x < std::min(ink.cols, edge(cx + 1)); ++x) top = std::max(top, d[x]);
             }
-            if (top <= center || rng_.uniform(0.0, 1.0) > 0.8) continue;
+            // 0.5 of cells, was 0.8: the 1000 dpi fingertips carried visibly too many pores.
+            if (top <= center || rng_.uniform(0.0, 1.0) > 0.5) continue;
             const float near_top = std::max(center, 0.7f * top);
             int seen = 0;
             cv::Point best(-1, -1);
@@ -1410,7 +1785,7 @@ void PalmPrint::composite() {
             cv::Mat near_u(labels_.size(), CV_32F, cv::Scalar(1e9)), near_t(labels_.size(), CV_32F, cv::Scalar(0));
             for (const Stroke& stroke : strokes_) {
                 const size_t n = stroke.pts.size();
-                if (n < 2) continue;
+                if (n < 2 || !with_creases_) continue;
                 std::vector<double> arc(n, 0.0);
                 for (size_t i = 1; i < n; ++i)
                     arc[i] = arc[i - 1] + std::hypot(double(stroke.pts[i].x - stroke.pts[i - 1].x), double(stroke.pts[i].y - stroke.pts[i - 1].y));
@@ -1456,6 +1831,7 @@ void PalmPrint::composite() {
         cv::GaussianBlur(pit, pit, cv::Size(0, 0), 0.7);
         pit = cv::min(pit * 2.0, 1.0);
         height_ = cv::Mat::zeros(labels_.size(), CV_32F);
+        const double palm_swell = kPalmSwell, palm_lift = kPalmLift;
         for (int y = 0; y < labels_.rows; ++y) {
             const uchar* h = hand.ptr<uchar>(y);
             const float* sh = sharp.ptr<float>(y);
@@ -1473,12 +1849,52 @@ void PalmPrint::composite() {
                 const double w = st[x];
                 const double palmness = std::clamp((1.0 - w) / 0.45, 0.0, 1.0);
                 const double crest = std::clamp<double>((1.0 - palmness) * sh[x] + palmness * so[x], -1.0, 1.0);
-                const double ridge = 0.5 * crest * w * (1.0 + 0.3 * palmness * sw[x]) + 0.12 * palmness * lf[x];
+                const double ridge = 0.5 * crest * w * (1.0 + palm_swell * palmness * sw[x]) + palm_lift * palmness * lf[x];
                 // Creases that run off the outline fade out with the ridges instead of ending in a cliff.
                 const double cut = g[x] * amp;
                 double v = amp * (1.0 - std::min(cut, 1.0)) * ridge - cut;
                 const double pit_depth = p[x] * amp;
-                v = v * (1.0 - pit_depth) - 0.6 * w * pit_depth;
+                v = v * (1.0 - pit_depth) - 0.30 * w * pit_depth;
+                // Crossing horizontal and vertical lines on the phalanges, over the parallel
+                // ridges. Shallow, and faded on the joint itself, where the coarse band and the
+                // model's flexion crease are the thick mark.
+                const int region = region_of(h[x] ? labels_.at<uint8_t>(y, x) : 0);
+                const int finger = finger_of(h[x] ? labels_.at<uint8_t>(y, x) : 0);
+                if ((region == MIDDLE || region == PROXIMAL) && finger < kFingers) {
+                    const Finger& f = fingers_[finger];
+                    const cv::Point2d rel = to_cm(x, y) - f.base;
+                    const double along = rel.dot(f.axis_dir);
+                    const double across_cm = rel.dot(f.across);
+                    const int s0 = region == MIDDLE ? 1 : 0;
+                    const double dj = std::min(std::abs(along - f.seg_at[s0]), std::abs(along - f.seg_at[s0 + 1]));
+                    auto nearest = [](double t, double spacing, double phase) {
+                        double m = std::fmod(t - phase, spacing);
+                        if (m < 0) m += spacing;
+                        return std::min(m, spacing - m);
+                    };
+                    // Bend and stretch the grid, and drop pieces of each line, so the crosshatch
+                    // is not a ruled lattice. The waves are fixed per finger.
+                    const double ax = along + 0.07 * std::sin(across_cm * 8.0 + finger)
+                        + 0.04 * std::sin(along * 4.7 + finger * 1.3);
+                    const double ay = across_cm + 0.06 * std::sin(along * 6.5 + finger * 0.7)
+                        + 0.03 * std::sin(across_cm * 10.0 + finger);
+                    const double space_h = 0.34 * (1.0 + 0.35 * std::sin(ax * 3.1 + finger));
+                    const double space_v = 0.30 * (1.0 + 0.35 * std::sin(ay * 3.8 + finger * 1.1));
+                    const double half_h = 0.060 * (0.7 + 0.5 * (0.5 + 0.5 * std::sin(ay * 9.0 + finger)));
+                    const double half_v = 0.055 * (0.7 + 0.5 * (0.5 + 0.5 * std::sin(ax * 8.0 + finger * 1.4)));
+                    auto bar = [](double d, double half) {
+                        const double u = d / half;
+                        if (u >= 1.0) return 0.0;
+                        const double t = 1.0 - u;
+                        return t * t * (3.0 - 2.0 * t);
+                    };
+                    const double gap_h = smoothstep((std::sin(ay * 7.0 + ax * 1.5 + finger) - 0.15) / 0.7);
+                    const double gap_v = smoothstep((std::sin(ax * 6.2 + ay * 1.2 + finger * 2.0) - 0.15) / 0.7);
+                    const double hh = bar(nearest(ax, space_h, finger * 0.13), half_h) * gap_h;
+                    const double vv = bar(nearest(ay, space_v, finger * 0.22), half_v) * gap_v;
+                    const double cross = std::max(hh, vv) * smoothstep(dj / 0.22);
+                    v -= 0.42 * amp * cross;
+                }
                 out[x] = static_cast<float>(v);
             }
         }
@@ -1517,6 +1933,7 @@ void PalmPrint::generate() {
               << " I3=" << inter_loop_[1] << " I4=" << inter_loop_[2]
               << " hypothenar=" << (hypo_pattern_ == ARCH ? "arch" : "loop") << std::endl;
     build_orientation();
+    std::cout << "flow" << guide_summary_ << std::endl;
     build_period();
     render_ridges();
     composite();
@@ -1624,7 +2041,9 @@ bool PalmPrint::dump_creases(const std::string& path) const {
     if (!contours.empty()) cv::approxPolyDP(contours[biggest], outline, 1.5, true);
 
     char buf[128];
-    std::snprintf(buf, sizeof(buf), "{\"dpi\":%d,\"width\":%d,\"height\":%d,\"px_per_cm\":%.4f,", dpi_, width, height, scale_);
+    // x0/y0: where the window sits in the full image (labels_ is already mirrored for -right).
+    std::snprintf(buf, sizeof(buf), "{\"dpi\":%d,\"width\":%d,\"height\":%d,\"px_per_cm\":%.4f,\"x0\":%d,\"y0\":%d,",
+        dpi_, width, height, scale_, x0, y0);
     out << buf << "\"outline\":[";
     for (size_t i = 0; i < outline.size(); ++i) {
         std::snprintf(buf, sizeof(buf), "%s[%d,%d]", i ? "," : "", outline[i].x - x0, outline[i].y - y0);
@@ -1656,6 +2075,55 @@ bool PalmPrint::dump_creases(const std::string& path) const {
         }
         flush();
     }
+    out << "]}";
+    return static_cast<bool>(out);
+}
+
+bool PalmPrint::dump_geometry(const std::string& path) const {
+    if (labels_.empty()) return false;
+    std::filesystem::path file(path);
+    if (file.has_parent_path()) std::filesystem::create_directories(file.parent_path());
+    std::ofstream out(path);
+    if (!out) return false;
+    // Finger geometry lives in the left-hand frame; labels_ is already mirrored for -right.
+    auto pt = [&](const cv::Point2d& cm) {
+        const cv::Point2d q = warp(cm);
+        double x = (q.x - bounds_.x) * scale_ + margin_, y = (q.y - bounds_.y) * scale_ + margin_;
+        if (right_hand_) x = labels_.cols - 1 - x;
+        char b[64];
+        std::snprintf(b, sizeof(b), "[%.2f,%.2f]", x, y);
+        return std::string(b);
+    };
+    char buf[160];
+    std::snprintf(buf, sizeof(buf), "{\"dpi\":%d,\"width\":%d,\"height\":%d,\"px_per_cm\":%.4f,\"right\":%s,\"fingers\":[",
+        dpi_, labels_.cols, labels_.rows, scale_, right_hand_ ? "true" : "false");
+    out << buf;
+    for (int i = 0; i < kFingers; ++i) {
+        const Finger& f = fingers_[i];
+        auto half_width = [&](double s) { return 0.5 * f.width * (1.0 - 0.14 * std::clamp(s / f.length, 0.0, 1.0)); };
+        // Joint boundaries from the base (s = 0) to the end of the distal segment; the region
+        // fields change there, so these are the lines a model's flexion creases must cover.
+        out << (i ? "," : "") << "{\"name\":\"" << f.name << "\",\"segments\":" << f.segments << ",\"joints\":[";
+        for (int s = 0; s <= f.segments; ++s) {
+            const cv::Point2d c = f.base + f.axis_dir * f.seg_at[s];
+            const double hw = half_width(f.seg_at[s]);
+            out << (s ? "," : "") << "{\"along_cm\":" << f.seg_at[s] << ",\"c\":" << pt(c)
+                << ",\"a\":" << pt(c + f.across * hw) << ",\"b\":" << pt(c - f.across * hw) << "}";
+        }
+        // The distal cap is a circle of the end half width around the last joint point.
+        out << "],\"tip\":" << pt(f.base + f.axis_dir * (f.length + half_width(f.length))) << "}";
+    }
+    cv::Mat mask;
+    cv::compare(labels_, 0, mask, cv::CMP_GT);
+    std::vector<std::vector<cv::Point>> contours;
+    cv::findContours(mask, contours, cv::RETR_EXTERNAL, cv::CHAIN_APPROX_NONE);
+    size_t biggest = 0;
+    for (size_t i = 1; i < contours.size(); ++i)
+        if (contours[i].size() > contours[biggest].size()) biggest = i;
+    out << "],\"outline\":[";
+    if (!contours.empty())
+        for (size_t i = 0; i < contours[biggest].size(); ++i)
+            out << (i ? "," : "") << "[" << contours[biggest][i].x << "," << contours[biggest][i].y << "]";
     out << "]}";
     return static_cast<bool>(out);
 }
